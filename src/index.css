@@ -12,25 +12,68 @@
     font-variant-numeric: tabular-nums;
   }
 
+  input::placeholder,
+  textarea::placeholder {
+    color: #4b5563;
+    opacity: 1;
+  }
+
   button:focus-visible,
   a:focus-visible,
   input:focus-visible,
   select:focus-visible,
-  textarea:focus-visible {
+  textarea:focus-visible,
+  [tabindex]:focus-visible {
     outline: 2px solid #047857;
+    outline-offset: 2px;
+  }
+
+  .focus-on-dark:focus-visible {
+    outline: 2px solid #6ee7b7;
     outline-offset: 2px;
   }
 }
 
 @media print {
+  body {
+    background: #ffffff !important;
+  }
+
   .no-print {
     display: none !important;
   }
+
+  .print-modal-root {
+    position: static !important;
+    inset: auto !important;
+    display: block !important;
+    background: transparent !important;
+    padding: 0 !important;
+    backdrop-filter: none !important;
+  }
+
+  .print-modal-card {
+    max-height: none !important;
+    max-width: 100% !important;
+    overflow: visible !important;
+    border: none !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+  }
+
+  .print-modal-grid {
+    display: block !important;
+    padding: 0 !important;
+  }
+
   .print-signboard {
     display: block !important;
+    max-width: 480px !important;
     border: 2px solid #111827 !important;
     box-shadow: none !important;
-    margin: 0 auto !important;
+    margin: 1rem auto !important;
     page-break-inside: avoid;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
   }
 }
