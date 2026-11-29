@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   GeneratedPromo,
   PromoLanguage,
@@ -7,6 +8,56 @@ import {
 } from '../shared/types.js';
 import { buildDeterministicPromo } from '../shared/promo.js';
 import { sanitizeText } from '../shared/validation.js';
+
+const GEMINI_API_URL =
+  'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent';
+const GEMINI_CACHE_TTL_MS = 5 * 60 * 1000;
+const GEMINI_CACHE_MAX_ENTRIES = 100;
+
+interface CacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+const promoCache = new Map<string, CacheEntry<GeneratedPromo>>();
+const triageCache = new Map<string, CacheEntry<Map<string, string>>>();
+
+export function clearGeminiCache(): void {
+  promoCache.clear();
+  triageCache.clear();
+}
+
+function hashKeyParts(parts: unknown[]): string {
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+}
+
+function getCached<T>(cache: Map<string, CacheEntry<T>>, key: string): T | null {
+  const entry = cache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    cache.delete(key);
+    return null;
+  }
+  return entry.value;
+}
+
+function setCached<T>(cache: Map<string, CacheEntry<T>>, key: string, value: T): void {
+  const now = Date.now();
+  if (cache.size >= GEMINI_CACHE_MAX_ENTRIES) {
+    for (const [k, entry] of cache.entries()) {
+      if (now > entry.expiresAt) {
+        cache.delete(k);
+      }
+    }
+    if (cache.size >= GEMINI_CACHE_MAX_ENTRIES) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey !== undefined) {
+        cache.delete(oldestKey);
+      }
+    }
+  }
+  cache.set(key, { value, expiresAt: now + GEMINI_CACHE_TTL_MS });
+}
 
 const LANGUAGE_LABELS: Record<PromoLanguage, string> = {
   en: 'English',
@@ -31,6 +82,37 @@ function parseGeminiJson<T>(rawText: string): T | null {
   } catch {
     return null;
   }
+}
+
+async function callGeminiJson<T>(
+  apiKey: string,
+  prompt: string,
+  timeoutMs: number
+): Promise<T | null> {
+  const response = await fetch(GEMINI_API_URL, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': apiKey,
+    },
+    signal: AbortSignal.timeout(timeoutMs),
+    body: JSON.stringify({
+      contents: [{ parts: [{ text: prompt }] }],
+      generationConfig: { responseMimeType: 'application/json' },
+    }),
+  });
+
+  if (!response.ok) {
+    return null;
+  }
+
+  const data = (await response.json()) as {
+    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+  };
+  const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+  if (!rawText) return null;
+
+  return parseGeminiJson<T>(rawText);
 }
 
 /**
@@ -58,18 +140,48 @@ export async function generatePromoWithFallback(params: {
     return baseline;
   }
 
+  const safeShopName = sanitizeText(params.shop.shopName, 80);
+  const safeNeighborhood = sanitizeText(params.shop.neighborhood, 80);
+  const safePickupWindow = sanitizeText(params.shop.pickupWindow, 60);
+  const safeItemName = sanitizeText(baseline.itemName, 100);
+  const safeUnit = sanitizeText(params.triage.item.unit, 20);
+  const safeBundleNote = baseline.bundleNote
+    ? sanitizeText(baseline.bundleNote, 120)
+    : '';
+  const safeCurrency = sanitizeText(params.shop.currencySymbol, 4) || '₹';
+
+  const cacheKey = hashKeyParts([
+    'promo',
+    apiKey,
+    baseline.itemId,
+    safeItemName,
+    params.triage.item.quantity,
+    baseline.originalPrice,
+    baseline.dealPrice,
+    baseline.discountPct,
+    safeUnit,
+    safeBundleNote,
+    safeShopName,
+    safeNeighborhood,
+    safePickupWindow,
+    safeCurrency,
+    params.language,
+    params.tone,
+  ]);
+  const cached = getCached(promoCache, cacheKey);
+  if (cached) {
+    return { ...cached };
+  }
+
   try {
-    const prompt = `You are a hyperlocal marketing assistant for a neighborhood retail shop named "${sanitizeText(
-      params.shop.shopName,
-      80
-    )}" in "${sanitizeText(params.shop.neighborhood, 80)}".
+    const prompt = `You are a hyperlocal marketing assistant for a neighborhood retail shop named "${safeShopName}" in "${safeNeighborhood}".
 Create concise promotional copy for:
-- Item: ${baseline.itemName}
-- Remaining Stock: ${params.triage.item.quantity} ${params.triage.item.unit}
-- Regular Price: ${params.shop.currencySymbol}${baseline.originalPrice}
-- Deal Price: ${params.shop.currencySymbol}${baseline.dealPrice} (${baseline.discountPct}% off)
-${baseline.bundleNote ? `- Bundle pairing: ${baseline.bundleNote}` : ''}
-- Pickup Window: ${params.shop.pickupWindow}
+- Item: ${safeItemName}
+- Remaining Stock: ${params.triage.item.quantity} ${safeUnit}
+- Regular Price: ${safeCurrency}${baseline.originalPrice}
+- Deal Price: ${safeCurrency}${baseline.dealPrice} (${baseline.discountPct}% off)
+${safeBundleNote ? `- Bundle pairing: ${safeBundleNote}` : ''}
+- Pickup Window: ${safePickupWindow}
 - Language: ${LANGUAGE_LABELS[params.language]}
 - Tone: ${TONE_LABELS[params.tone]}
 
@@ -81,32 +193,7 @@ Return ONLY a valid JSON object with exact string keys:
   "signboardFooter": "shop name + pickup urgency under 80 chars"
 }`;
 
-    const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(
-        apiKey
-      )}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: AbortSignal.timeout(6000),
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: { responseMimeType: 'application/json' },
-        }),
-      }
-    );
-
-    if (!response.ok) {
-      return baseline;
-    }
-
-    const data = (await response.json()) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-    };
-    const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (!rawText) return baseline;
-
-    const parsed = parseGeminiJson<Partial<GeneratedPromo>>(rawText);
+    const parsed = await callGeminiJson<Partial<GeneratedPromo>>(apiKey, prompt, 6000);
     if (
       !parsed ||
       typeof parsed.whatsappMessage !== 'string' ||
@@ -117,14 +204,30 @@ Return ONLY a valid JSON object with exact string keys:
       return baseline;
     }
 
-    return {
+    const whatsappMessage = sanitizeText(parsed.whatsappMessage, 700);
+    const signboardHeadline = sanitizeText(parsed.signboardHeadline, 80);
+    const signboardSubtext = sanitizeText(parsed.signboardSubtext, 120);
+    const signboardFooter = sanitizeText(parsed.signboardFooter, 100);
+
+    if (
+      !whatsappMessage ||
+      !signboardHeadline ||
+      !signboardSubtext ||
+      !signboardFooter
+    ) {
+      return baseline;
+    }
+
+    const generated: GeneratedPromo = {
       ...baseline,
-      whatsappMessage: sanitizeText(parsed.whatsappMessage, 700),
-      signboardHeadline: sanitizeText(parsed.signboardHeadline, 80),
-      signboardSubtext: sanitizeText(parsed.signboardSubtext, 120),
-      signboardFooter: sanitizeText(parsed.signboardFooter, 100),
+      whatsappMessage,
+      signboardHeadline,
+      signboardSubtext,
+      signboardFooter,
       aiSource: 'gemini',
     };
+    setCached(promoCache, cacheKey, generated);
+    return { ...generated };
   } catch {
     return baseline;
   }
@@ -145,54 +248,64 @@ export async function enrichTriageNotesWithGemini(
     return { results, aiSource: 'deterministic' };
   }
 
-  try {
-    const compactPayload = actionable.map((r) => ({
-      id: r.item.id,
-      name: r.item.name,
-      bucket: r.bucket,
-      qty: r.item.quantity,
-      unit: r.item.unit,
-      daysUntilDate: r.daysUntilDate,
-      dailySalesRate: r.item.dailySalesRate,
-      bundleWith: r.bundleWithItemName || null,
-    }));
+  const safeShopName = sanitizeText(shop.shopName, 60);
+  const compactPayload = actionable.map((r) => ({
+    id: r.item.id,
+    name: sanitizeText(r.item.name, 100),
+    bucket: r.bucket,
+    qty: r.item.quantity,
+    unit: sanitizeText(r.item.unit, 20),
+    daysUntilDate: r.daysUntilDate,
+    dailySalesRate: r.item.dailySalesRate,
+    bundleWith: r.bundleWithItemName ? sanitizeText(r.bundleWithItemName, 100) : null,
+  }));
 
-    const prompt = `For local shop "${sanitizeText(shop.shopName, 60)}", write 1 concise actionable sentence of advice (under 160 chars) for each flagged inventory item. Return ONLY JSON array of {"id": string, "reasoning": string}.\nItems: ${JSON.stringify(
+  const cacheKey = hashKeyParts(['triage', apiKey, safeShopName, compactPayload]);
+  const cachedAdvice = getCached(triageCache, cacheKey);
+  if (cachedAdvice && cachedAdvice.size > 0) {
+    const enrichedFromCache = results.map((r) =>
+      cachedAdvice.has(r.item.id)
+        ? { ...r, reasoning: cachedAdvice.get(r.item.id)! }
+        : r
+    );
+    return { results: enrichedFromCache, aiSource: 'gemini' };
+  }
+
+  try {
+    const prompt = `For local shop "${safeShopName}", write 1 concise actionable sentence of advice (under 160 chars) for each flagged inventory item. Return ONLY JSON array of {"id": string, "reasoning": string}.\nItems: ${JSON.stringify(
       compactPayload
     )}`;
 
-    const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(
-        apiKey
-      )}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: AbortSignal.timeout(5000),
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: { responseMimeType: 'application/json' },
-        }),
-      }
+    const adviceList = await callGeminiJson<Array<{ id: string; reasoning: string }>>(
+      apiKey,
+      prompt,
+      5000
     );
+    if (!Array.isArray(adviceList)) {
+      return { results, aiSource: 'deterministic' };
+    }
 
-    if (!response.ok) return { results, aiSource: 'deterministic' };
-    const data = (await response.json()) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-    };
-    const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (!rawText) return { results, aiSource: 'deterministic' };
-
-    const adviceList = parseGeminiJson<Array<{ id: string; reasoning: string }>>(rawText);
-    if (!Array.isArray(adviceList)) return { results, aiSource: 'deterministic' };
-
+    const actionableIds = new Set(actionable.map((r) => r.item.id));
     const adviceMap = new Map<string, string>();
     for (const entry of adviceList) {
-      if (entry && typeof entry.id === 'string' && typeof entry.reasoning === 'string') {
-        adviceMap.set(entry.id, sanitizeText(entry.reasoning, 220));
+      if (
+        entry &&
+        typeof entry.id === 'string' &&
+        actionableIds.has(entry.id) &&
+        typeof entry.reasoning === 'string'
+      ) {
+        const cleanReasoning = sanitizeText(entry.reasoning, 220);
+        if (cleanReasoning) {
+          adviceMap.set(entry.id, cleanReasoning);
+        }
       }
     }
 
+    if (adviceMap.size === 0) {
+      return { results, aiSource: 'deterministic' };
+    }
+
+    setCached(triageCache, cacheKey, adviceMap);
     const enriched = results.map((r) =>
       adviceMap.has(r.item.id)
         ? { ...r, reasoning: adviceMap.get(r.item.id)! }

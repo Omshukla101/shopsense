@@ -6,6 +6,7 @@ import {
   PromoTone,
   ShopSettings,
   TriageResponse,
+  ValidationErrorDetail,
 } from '../shared/types.js';
 import {
   parseStructuredTextPaste,
@@ -25,11 +26,53 @@ export interface CreateAppOptions {
   seedIfEmpty?: boolean;
   geminiApiKey?: string;
   staticDir?: string;
+  rateLimitMax?: {
+    aiTriage?: number;
+    promos?: number;
+    bulk?: number;
+  };
 }
 
 export interface AppInstance {
   app: Express;
   db: ShopSenseDb;
+}
+
+function createRateLimiter(windowMs: number, maxRequests: number) {
+  const buckets = new Map<string, { count: number; resetAt: number }>();
+
+  return (req: Request, res: Response): boolean => {
+    if (maxRequests <= 0) return true;
+    const now = Date.now();
+    if (buckets.size >= 500) {
+      for (const [k, b] of buckets.entries()) {
+        if (now >= b.resetAt) buckets.delete(k);
+      }
+      while (buckets.size >= 2000) {
+        const oldest = buckets.keys().next().value;
+        if (oldest === undefined) break;
+        buckets.delete(oldest);
+      }
+    }
+
+    const key = req.ip || req.socket.remoteAddress || 'unknown';
+    const existing = buckets.get(key);
+    if (!existing || now >= existing.resetAt) {
+      buckets.set(key, { count: 1, resetAt: now + windowMs });
+      return true;
+    }
+
+    existing.count += 1;
+    if (existing.count > maxRequests) {
+      const retryAfterSec = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({
+        error: 'Too many requests. Please try again shortly.',
+      });
+      return false;
+    }
+    return true;
+  };
 }
 
 export function createApp(options: CreateAppOptions = {}): AppInstance {
@@ -42,8 +85,22 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   });
 
   const app = express();
+  app.set('trust proxy', 1);
   app.disable('x-powered-by');
   app.use(express.json({ limit: '128kb' }));
+
+  const aiTriageLimiter = createRateLimiter(
+    60_000,
+    options.rateLimitMax?.aiTriage ?? 20
+  );
+  const promoLimiter = createRateLimiter(
+    60_000,
+    options.rateLimitMax?.promos ?? 30
+  );
+  const bulkLimiter = createRateLimiter(
+    60_000,
+    options.rateLimitMax?.bulk ?? 20
+  );
 
   // Security headers
   app.use((_req: Request, res: Response, next: NextFunction) => {
@@ -82,30 +139,45 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   });
 
   app.put('/api/settings', (req: Request, res: Response) => {
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      res.status(400).json({ error: 'Invalid settings payload.' });
+      return;
+    }
+
     const body = req.body as Record<string, unknown>;
-    const shopName = sanitizeText(body?.shopName, 80);
-    const neighborhood = sanitizeText(body?.neighborhood, 80);
-    const pickupWindow = sanitizeText(body?.pickupWindow, 60);
+    const shopName = sanitizeText(body.shopName, 80);
+    const neighborhood = sanitizeText(body.neighborhood, 80);
+    const pickupWindow = sanitizeText(body.pickupWindow, 60);
     const allowedCurrencies = new Set(['₹', '$', '€', '£']);
-    const currencySymbol =
-      typeof body?.currencySymbol === 'string' &&
-      allowedCurrencies.has(body.currencySymbol)
-        ? body.currencySymbol
-        : '₹';
+    const errors: ValidationErrorDetail[] = [];
 
     if (shopName.length < 2 || neighborhood.length < 2 || pickupWindow.length < 2) {
+      errors.push({
+        field: 'settings',
+        message: 'Shop name, neighborhood, and pickup window must each be at least 2 characters.',
+      });
+    }
+
+    const rawCurrency = body.currencySymbol;
+    if (
+      rawCurrency !== undefined &&
+      (typeof rawCurrency !== 'string' || !allowedCurrencies.has(rawCurrency))
+    ) {
+      errors.push({
+        field: 'currencySymbol',
+        message: 'Currency symbol must be one of ₹, $, €, or £.',
+      });
+    }
+
+    if (errors.length > 0) {
       res.status(400).json({
         error: 'Validation failed',
-        errors: [
-          {
-            field: 'settings',
-            message: 'Shop name, neighborhood, and pickup window must each be at least 2 characters.',
-          },
-        ],
+        errors,
       });
       return;
     }
 
+    const currencySymbol = typeof rawCurrency === 'string' ? rawCurrency : '₹';
     const updated: ShopSettings = {
       shopName,
       neighborhood,
@@ -148,6 +220,8 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
 
   // Bulk structured text-paste or JSON array import
   app.post('/api/inventory/bulk', (req: Request, res: Response) => {
+    if (!bulkLimiter(req, res)) return;
+
     const body = req.body as Record<string, unknown>;
     if (!body || (typeof body.rawText !== 'string' && !Array.isArray(body.items))) {
       res.status(400).json({
@@ -165,7 +239,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
         });
         return;
       }
-      const created = parsed.items.map((item) => db.createItem(item));
+      const created = db.createItemsBulk(parsed.items);
       res.status(201).json({
         addedCount: created.length,
         added: created,
@@ -174,9 +248,16 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
       return;
     }
 
+    const arr = body.items as unknown[];
+    if (arr.length > 500) {
+      res.status(400).json({
+        error: 'Bulk import is limited to 500 items per request.',
+      });
+      return;
+    }
+
     const validItems = [];
     const errors: Array<{ line: number; raw: string; error: string }> = [];
-    const arr = (body.items as unknown[]).slice(0, 500);
     for (let i = 0; i < arr.length; i++) {
       const check = validateInventoryItemInput(arr[i]);
       if (check.ok) {
@@ -198,7 +279,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
       return;
     }
 
-    const created = validItems.map((item) => db.createItem(item));
+    const created = db.createItemsBulk(validItems);
     res.status(201).json({
       addedCount: created.length,
       added: created,
@@ -215,20 +296,30 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
       return;
     }
 
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      res.status(400).json({ error: 'Invalid update payload.' });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown>;
     const merged = {
-      name: req.body?.name ?? existing.name,
-      quantity: req.body?.quantity ?? existing.quantity,
-      unitPrice: req.body?.unitPrice ?? existing.unitPrice,
+      name: body.name !== undefined ? body.name : existing.name,
+      quantity: body.quantity !== undefined ? body.quantity : existing.quantity,
+      unitPrice: body.unitPrice !== undefined ? body.unitPrice : existing.unitPrice,
       expiryOrRestockDate:
-        req.body?.expiryOrRestockDate !== undefined
-          ? req.body.expiryOrRestockDate
+        body.expiryOrRestockDate !== undefined
+          ? body.expiryOrRestockDate
           : existing.expiryOrRestockDate,
-      dateType: req.body?.dateType ?? existing.dateType,
-      category: req.body?.category ?? existing.category,
-      unit: req.body?.unit ?? existing.unit,
-      dailySalesRate: req.body?.dailySalesRate ?? existing.dailySalesRate,
-      lowStockThreshold: req.body?.lowStockThreshold ?? existing.lowStockThreshold,
-      daysUnsold: req.body?.daysUnsold ?? existing.daysUnsold,
+      dateType: body.dateType !== undefined ? body.dateType : existing.dateType,
+      category: body.category !== undefined ? body.category : existing.category,
+      unit: body.unit !== undefined ? body.unit : existing.unit,
+      dailySalesRate:
+        body.dailySalesRate !== undefined ? body.dailySalesRate : existing.dailySalesRate,
+      lowStockThreshold:
+        body.lowStockThreshold !== undefined
+          ? body.lowStockThreshold
+          : existing.lowStockThreshold,
+      daysUnsold: body.daysUnsold !== undefined ? body.daysUnsold : existing.daysUnsold,
     };
 
     const validation = validateInventoryItemInput(merged);
@@ -292,8 +383,13 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     res.send([header, ...rows].join('\n'));
   });
 
-  // Triage endpoint (deterministic + optional Gemini reasoning)
+  // Triage endpoint (deterministic + optional Gemini reasoning when ?ai=1)
   app.get('/api/triage', async (req: Request, res: Response) => {
+    const useAi = req.query.ai === '1';
+    if (useAi && !aiTriageLimiter(req, res)) {
+      return;
+    }
+
     const settings = db.getSettings();
     const items = db.listItems();
     const { results, summary } = evaluateInventoryTriage(
@@ -301,7 +397,6 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
       settings.currencySymbol
     );
 
-    const useAi = req.query.ai !== '0';
     if (useAi) {
       const enriched = await enrichTriageNotesWithGemini(
         results,
@@ -329,6 +424,8 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
 
   // Hyperlocal Promo generator endpoint
   app.post('/api/promos/generate', async (req: Request, res: Response) => {
+    if (!promoLimiter(req, res)) return;
+
     const body = req.body as Record<string, unknown>;
     const itemId = sanitizeText(body?.itemId, 64);
     if (!itemId) {

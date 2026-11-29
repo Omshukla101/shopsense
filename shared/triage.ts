@@ -5,8 +5,23 @@ import {
   TriageSummary,
 } from './types.js';
 
+export function getLocalIsoDate(
+  offsetDays = 0,
+  baseDate: Date = new Date()
+): string {
+  const d = new Date(
+    baseDate.getFullYear(),
+    baseDate.getMonth(),
+    baseDate.getDate() + offsetDays
+  );
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
 export function getTodayIsoDate(): string {
-  return new Date().toISOString().slice(0, 10);
+  return getLocalIsoDate(0);
 }
 
 export function diffDaysBetweenIso(fromIso: string, toIso: string): number {
@@ -29,6 +44,61 @@ function roundDealPrice(price: number, currencySymbol: string): number {
   return Math.max(0.5, Math.round(price * 100) / 100);
 }
 
+interface ItemSignals {
+  daysUntilDate: number | null;
+  daysOfCover: number;
+  isNearExpiry: boolean;
+  isExcessiveStock: boolean;
+  isLowStock: boolean;
+  isSlowMover: boolean;
+}
+
+function computeItemSignals(
+  item: InventoryItem,
+  referenceDateIso: string
+): ItemSignals {
+  const daysUntilDate = item.expiryOrRestockDate
+    ? diffDaysBetweenIso(referenceDateIso, item.expiryOrRestockDate)
+    : null;
+  const safeRate = Math.max(item.dailySalesRate, 0.05);
+  const daysOfCover =
+    item.quantity > 0 ? Math.round((item.quantity / safeRate) * 10) / 10 : 0;
+
+  // Out of stock or critically low fast-mover -> Restock Alert (unless already expired/expiring <= 4d with qty > 0)
+  const isNearExpiry =
+    item.dateType === 'expiry' &&
+    daysUntilDate !== null &&
+    item.quantity > 0 &&
+    (daysUntilDate <= 4 ||
+      (daysUntilDate <= 14 && daysOfCover > Math.max(1, daysUntilDate) * 1.15));
+
+  const isExcessiveStock =
+    item.quantity > 0 &&
+    item.lowStockThreshold > 0 &&
+    item.quantity >= item.lowStockThreshold * 6 &&
+    item.daysUnsold < 14 &&
+    (daysOfCover >= 25 ||
+      (item.dateType === 'expiry' && daysUntilDate !== null && daysUntilDate <= 21));
+
+  const isLowStock =
+    item.quantity <= item.lowStockThreshold ||
+    (item.dailySalesRate >= 2 && daysOfCover <= 2.5) ||
+    (item.dateType === 'restock' && daysUntilDate !== null && daysUntilDate <= 2);
+
+  const isSlowMover =
+    item.quantity >= 4 &&
+    (item.daysUnsold >= 14 || (item.dailySalesRate <= 0.4 && daysOfCover >= 20));
+
+  return {
+    daysUntilDate,
+    daysOfCover,
+    isNearExpiry,
+    isExcessiveStock,
+    isLowStock,
+    isSlowMover,
+  };
+}
+
 /**
  * Evaluates a store's inventory list into the four triage buckets:
  * Urgent Clearance, Restock Alerts, Smart Bundling, and Healthy.
@@ -38,34 +108,35 @@ export function evaluateInventoryTriage(
   currencySymbol = '₹',
   referenceDateIso: string = getTodayIsoDate()
 ): { results: TriageItemResult[]; summary: TriageSummary } {
-  // Find popular high-velocity items to serve as bundle anchors for slow movers
-  const popularAnchors = [...items]
-    .filter((i) => i.quantity > 0 && i.dailySalesRate >= 2)
-    .sort((a, b) => b.dailySalesRate - a.dailySalesRate);
-  const topAnchor = popularAnchors[0];
+  const entries = items.map((item) => ({
+    item,
+    signals: computeItemSignals(item, referenceDateIso),
+  }));
 
-  const results: TriageItemResult[] = items.map((item) => {
-    const daysUntilDate = item.expiryOrRestockDate
-      ? diffDaysBetweenIso(referenceDateIso, item.expiryOrRestockDate)
-      : null;
-    const safeRate = Math.max(item.dailySalesRate, 0.05);
-    const daysOfCover =
-      item.quantity > 0 ? Math.round((item.quantity / safeRate) * 10) / 10 : 0;
+  // Only healthy, well-stocked, high-velocity items qualify as bundle anchors
+  const popularAnchors = entries
+    .filter(
+      ({ item, signals }) =>
+        item.quantity > 0 &&
+        item.quantity > item.lowStockThreshold &&
+        item.dailySalesRate >= 2 &&
+        !signals.isNearExpiry &&
+        !signals.isExcessiveStock &&
+        !signals.isLowStock &&
+        !signals.isSlowMover
+    )
+    .sort((a, b) => b.item.dailySalesRate - a.item.dailySalesRate);
+  const topAnchor = popularAnchors[0]?.item;
 
-    // 1. Out of stock or critically low fast-mover -> Restock Alert (unless already expired/expiring <= 2d with qty > 0)
-    const isNearExpiry =
-      item.dateType === 'expiry' &&
-      daysUntilDate !== null &&
-      item.quantity > 0 &&
-      (daysUntilDate <= 4 ||
-        (daysUntilDate <= 14 && daysOfCover > Math.max(1, daysUntilDate) * 1.15));
-
-    const isExcessiveStock =
-      item.quantity > 0 &&
-      item.lowStockThreshold > 0 &&
-      item.quantity >= item.lowStockThreshold * 6 &&
-      item.daysUnsold < 14 &&
-      (daysOfCover >= 25 || (item.dateType === 'expiry' && daysUntilDate !== null && daysUntilDate <= 21));
+  const results: TriageItemResult[] = entries.map(({ item, signals }) => {
+    const {
+      daysUntilDate,
+      daysOfCover,
+      isNearExpiry,
+      isExcessiveStock,
+      isLowStock,
+      isSlowMover,
+    } = signals;
 
     if (isNearExpiry || isExcessiveStock) {
       const daysLeft = daysUntilDate ?? 7;
@@ -119,12 +190,6 @@ export function evaluateInventoryTriage(
       };
     }
 
-    // 2. Restock Alert: critically low stock or restock date due soon
-    const isLowStock =
-      item.quantity <= item.lowStockThreshold ||
-      (item.dailySalesRate >= 2 && daysOfCover <= 2.5) ||
-      (item.dateType === 'restock' && daysUntilDate !== null && daysUntilDate <= 2);
-
     if (isLowStock) {
       const missedDailyValue =
         Math.round(Math.max(item.dailySalesRate, 1) * item.unitPrice * 100) / 100;
@@ -155,11 +220,6 @@ export function evaluateInventoryTriage(
         reasoning: `At ${item.dailySalesRate}/day sales velocity, remaining stock covers ~${daysOfCover} days. Replenish ${reorderQty} ${item.unit} immediately to protect ${formatCurrency(missedDailyValue, currencySymbol)}/day revenue.`,
       };
     }
-
-    // 3. Smart Bundling: slow-moving stock paired with a popular item
-    const isSlowMover =
-      item.quantity >= 4 &&
-      (item.daysUnsold >= 14 || (item.dailySalesRate <= 0.4 && daysOfCover >= 20));
 
     if (isSlowMover) {
       const discountPct = item.daysUnsold >= 25 ? 25 : 20;
