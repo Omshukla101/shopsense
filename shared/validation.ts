@@ -47,7 +47,7 @@ export function parseAndValidateDate(rawDate: unknown): {
   isoDate: string | null;
   error?: string;
 } {
-  if (rawDate === null || rawDate === undefined || String(rawDate).trim() === '') {
+  if (rawDate === null || rawDate === undefined) {
     return { valid: true, isoDate: null };
   }
 
@@ -56,12 +56,16 @@ export function parseAndValidateDate(rawDate: unknown): {
   }
 
   const trimmed = rawDate.trim();
+  if (trimmed === '') {
+    return { valid: true, isoDate: null };
+  }
+
   let year: number;
   let month: number;
   let day: number;
 
-  const isoMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
-  const slashMatch = /^(\d{2})[\/\-](\d{2})[\/\-](\d{4})$/.exec(trimmed);
+  const isoMatch = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(trimmed);
+  const slashMatch = /^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/.exec(trimmed);
 
   if (isoMatch) {
     year = Number(isoMatch[1]);
@@ -231,56 +235,76 @@ export function validateInventoryItemInput(
 }
 
 function splitDelimitedLine(line: string, delimiter: string): string[] {
-  if (delimiter !== ',') {
-    return line.split(delimiter).map((p) => p.trim().replace(/^"|"$/g, ''));
-  }
   const fields: string[] = [];
   let current = '';
   let inQuotes = false;
+  let atFieldStart = true;
+
   for (let i = 0; i < line.length; i++) {
     const ch = line[i];
     if (ch === '"') {
       if (inQuotes && line[i + 1] === '"') {
         current += '"';
         i++;
+      } else if (inQuotes) {
+        inQuotes = false;
+      } else if (atFieldStart || current.trim() === '') {
+        inQuotes = true;
+        current = '';
       } else {
-        inQuotes = !inQuotes;
+        current += ch;
       }
-    } else if (ch === ',' && !inQuotes) {
+    } else if (ch === delimiter && !inQuotes) {
       fields.push(current.trim());
       current = '';
+      atFieldStart = true;
     } else {
       current += ch;
+      if (!/\s/.test(ch)) {
+        atFieldStart = false;
+      }
     }
   }
   fields.push(current.trim());
   return fields;
 }
 
+const MAX_PASTE_ROWS = 500;
+
+function isCsvExportHeader(parts: string[]): boolean {
+  return (
+    parts.length >= 6 &&
+    /item\s*name/i.test(parts[0]) &&
+    /qty|quantity/i.test(parts[1]) &&
+    /^unit$/i.test(parts[2]) &&
+    /unit\s*price/i.test(parts[3])
+  );
+}
+
 /**
  * Parses structured multi-line text pasted by a shop owner (comma, pipe, tab, or semicolon separated):
- * Format: Item Name, Quantity, Unit Price, Expiry/Restock Date [, Daily Sales] [, Category]
+ * Supports both simple format (Item Name, Quantity, Unit Price, Expiry/Restock Date [, Daily Sales] [, Category])
+ * and exported CSV columns when the CSV export header is present.
  */
 export function parseStructuredTextPaste(rawText: string): {
   items: InventoryItemInput[];
   errors: Array<{ line: number; raw: string; error: string }>;
 } {
-  const lines = rawText
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean)
-    .slice(0, 500);
+  const physicalLines = rawText.split(/\r?\n/);
 
   const items: InventoryItemInput[] = [];
   const errors: Array<{ line: number; raw: string; error: string }> = [];
+  let seenFirstNonEmpty = false;
+  let isCsvExportFormat = false;
+  let dataRowCount = 0;
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    // Skip header line if present
-    if (i === 0 && /item\s*name/i.test(line) && /qty|quantity/i.test(line)) {
+  for (let i = 0; i < physicalLines.length; i++) {
+    const line = physicalLines[i].trim();
+    if (!line) {
       continue;
     }
 
+    const lineNumber = i + 1;
     const delimiter = line.includes('|')
       ? '|'
       : line.includes('\t')
@@ -290,10 +314,80 @@ export function parseStructuredTextPaste(rawText: string): {
           : ',';
 
     const parts = splitDelimitedLine(line, delimiter);
+
+    if (!seenFirstNonEmpty) {
+      seenFirstNonEmpty = true;
+      if (isCsvExportHeader(parts)) {
+        isCsvExportFormat = true;
+        continue;
+      }
+      if (/item\s*name/i.test(line) && /qty|quantity/i.test(line)) {
+        continue;
+      }
+    }
+
+    if (dataRowCount >= MAX_PASTE_ROWS) {
+      errors.push({
+        line: lineNumber,
+        raw: sanitizeText(line, 300),
+        error: `Maximum ${MAX_PASTE_ROWS} rows per bulk import exceeded; remaining lines were not imported.`,
+      });
+      break;
+    }
+    dataRowCount++;
+
+    if (isCsvExportFormat) {
+      if (parts.length < 4) {
+        errors.push({
+          line: lineNumber,
+          raw: sanitizeText(line, 300),
+          error: 'Expected CSV columns: Item Name, Quantity, Unit, Unit Price [, Date Type] [, Date]',
+        });
+        continue;
+      }
+
+      const [
+        name,
+        qtyStr,
+        unitStr,
+        priceStr,
+        dateTypeStr,
+        dateStr,
+        salesStr,
+        thresholdStr,
+        daysUnsoldStr,
+        categoryStr,
+      ] = parts;
+
+      const validation = validateInventoryItemInput({
+        name,
+        quantity: qtyStr,
+        unit: unitStr || 'units',
+        unitPrice: priceStr,
+        dateType: dateTypeStr || 'expiry',
+        expiryOrRestockDate: dateStr || null,
+        dailySalesRate: salesStr === undefined || salesStr === '' ? 1 : salesStr,
+        lowStockThreshold: thresholdStr === undefined || thresholdStr === '' ? 5 : thresholdStr,
+        daysUnsold: daysUnsoldStr === undefined || daysUnsoldStr === '' ? 0 : daysUnsoldStr,
+        category: categoryStr || 'General',
+      });
+
+      if (!validation.ok) {
+        errors.push({
+          line: lineNumber,
+          raw: sanitizeText(line, 300),
+          error: validation.errors.map((e) => e.message).join(' '),
+        });
+      } else {
+        items.push(validation.value);
+      }
+      continue;
+    }
+
     if (parts.length < 3) {
       errors.push({
-        line: i + 1,
-        raw: sanitizeText(line, 80),
+        line: lineNumber,
+        raw: sanitizeText(line, 300),
         error: 'Expected at least: Item Name, Quantity, Unit Price [, Date YYYY-MM-DD]',
       });
       continue;
@@ -306,14 +400,14 @@ export function parseStructuredTextPaste(rawText: string): {
       unitPrice: priceStr,
       expiryOrRestockDate: dateStr || null,
       dateType: 'expiry',
-      dailySalesRate: salesStr || 1,
+      dailySalesRate: salesStr === undefined || salesStr === '' ? 1 : salesStr,
       category: categoryStr || 'General',
     });
 
     if (!validation.ok) {
       errors.push({
-        line: i + 1,
-        raw: sanitizeText(line, 80),
+        line: lineNumber,
+        raw: sanitizeText(line, 300),
         error: validation.errors.map((e) => e.message).join(' '),
       });
     } else {

@@ -26,16 +26,27 @@ describe('Input Validation & Sanitization', () => {
 
   it('rejects malformed and impossible calendar dates gracefully', () => {
     expect(parseAndValidateDate('2026-02-30').valid).toBe(false);
+    expect(parseAndValidateDate('32/13/2026').valid).toBe(false);
     expect(parseAndValidateDate('not-a-date').valid).toBe(false);
     expect(parseAndValidateDate('2026-13-01').valid).toBe(false);
+    expect(parseAndValidateDate([]).valid).toBe(false);
+    expect(parseAndValidateDate({}).valid).toBe(false);
 
     const validIso = parseAndValidateDate('2026-12-05');
     expect(validIso.valid).toBe(true);
     expect(validIso.isoDate).toBe('2026-12-05');
 
+    const validSingleDigitIso = parseAndValidateDate('2026-2-5');
+    expect(validSingleDigitIso.valid).toBe(true);
+    expect(validSingleDigitIso.isoDate).toBe('2026-02-05');
+
     const validSlash = parseAndValidateDate('05/12/2026');
     expect(validSlash.valid).toBe(true);
     expect(validSlash.isoDate).toBe('2026-12-05');
+
+    const validSingleDigitSlash = parseAndValidateDate('5/12/2026');
+    expect(validSingleDigitSlash.valid).toBe(true);
+    expect(validSingleDigitSlash.isoDate).toBe('2026-12-05');
   });
 
   it('rejects negative quantities and negative or zero unit prices', () => {
@@ -94,5 +105,49 @@ describe('Input Validation & Sanitization', () => {
     expect(result.items[0].unitPrice).toBe(12.5);
     expect(result.items[1].unitPrice).toBe(8.4);
     expect(result.items[1].expiryOrRestockDate).toBe('2027-02-15');
+  });
+
+  it('supports quoted fields across non-comma delimiters, preserves physical line numbers, and caps >500 rows explicitly', () => {
+    const raw = [
+      'Paneer; 10; 95; 2026-12-05',
+      '',
+      '"Cheese; ""Aged"""; -2; 120; 2026-12-05',
+      '"Milk | 1L" | 6 | 75 | 2026-12-04',
+    ].join('\n');
+    const result = parseStructuredTextPaste(raw);
+    expect(result.items).toHaveLength(2);
+    expect(result.items[1].name).toBe('Milk | 1L');
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors[0].line).toBe(3);
+    expect(result.errors[0].raw).toContain('Cheese');
+
+    const overLimit = Array.from({ length: 505 }, (_, i) => `Item ${i}, 5, 20, 2026-12-10`).join('\n');
+    const capped = parseStructuredTextPaste(overLimit);
+    expect(capped.items).toHaveLength(500);
+    expect(capped.errors).toHaveLength(1);
+    expect(capped.errors[0].line).toBe(501);
+    expect(capped.errors[0].error).toContain('500');
+  });
+
+  it('round-trips exported CSV header layout through structured paste', () => {
+    const csv = [
+      'Item Name,Quantity,Unit,Unit Price,Date Type,Expiry or Restock Date,Daily Sales Rate,Low Stock Threshold,Days Unsold,Category',
+      '"Fresh Paneer, 200g",18,packs,95,expiry,2026-12-05,5,6,0,"Dairy & Fresh"',
+    ].join('\n');
+    const parsed = parseStructuredTextPaste(csv);
+    expect(parsed.errors).toHaveLength(0);
+    expect(parsed.items).toHaveLength(1);
+    expect(parsed.items[0]).toEqual({
+      name: 'Fresh Paneer, 200g',
+      quantity: 18,
+      unit: 'packs',
+      unitPrice: 95,
+      dateType: 'expiry',
+      expiryOrRestockDate: '2026-12-05',
+      dailySalesRate: 5,
+      lowStockThreshold: 6,
+      daysUnsold: 0,
+      category: 'Dairy & Fresh',
+    });
   });
 });

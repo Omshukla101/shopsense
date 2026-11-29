@@ -1,7 +1,8 @@
 import http from 'node:http';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp, AppInstance } from '../server/app.js';
 import {
+  clearGeminiCache,
   enrichTriageNotesWithGemini,
   generatePromoWithFallback,
 } from '../server/geminiService.js';
@@ -29,6 +30,10 @@ describe('ShopSense REST API Integration', () => {
       server.close((err) => (err ? reject(err) : resolve()))
     );
     instance.db.close();
+  });
+
+  beforeEach(() => {
+    clearGeminiCache();
   });
 
   it('reports health status cleanly without exposing secrets', async () => {
@@ -109,11 +114,29 @@ describe('ShopSense REST API Integration', () => {
     expect(promoBody.discountPct).toBe(30);
     expect(promoBody.aiSource).toBe('deterministic');
 
-    // CSV formula-safe export check
+    // CSV formula-safe export check (leading formula prefix neutralized)
+    const formulaCreateRes = await fetch(`${baseUrl}/api/inventory`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: '=SUM(1,1) Dangerous Bread',
+        quantity: 5,
+        unitPrice: 40,
+        expiryOrRestockDate: tomorrow,
+      }),
+    });
+    expect(formulaCreateRes.status).toBe(201);
+    const formulaCreated = await formulaCreateRes.json();
+
     const csvRes = await fetch(`${baseUrl}/api/inventory/export/csv`);
     expect(csvRes.status).toBe(200);
     const csvText = await csvRes.text();
     expect(csvText).toContain('Item Name,Quantity');
+    expect(csvText).toContain(`"'=SUM(1,1) Dangerous Bread"`);
+
+    await fetch(`${baseUrl}/api/inventory/${formulaCreated.id}`, {
+      method: 'DELETE',
+    });
 
     // Delete item
     const delRes = await fetch(`${baseUrl}/api/inventory/${created.id}`, {
@@ -212,8 +235,40 @@ describe('ShopSense REST API Integration', () => {
       expect(fallbackPromo.aiSource).toBe('deterministic');
       expect(fallbackPromo.whatsappMessage).toContain('Om Bakery');
 
-      // Case 2: Gemini succeeds -> returns sanitized AI output
+      // Case 1b: Blank strings from Gemini fall back to deterministic promo
       globalThis.fetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      whatsappMessage: '   ',
+                      signboardHeadline: '<b></b>',
+                      signboardSubtext: 'Valid subtext',
+                      signboardFooter: 'Valid footer',
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      } as Response);
+
+      const blankPromoFallback = await generatePromoWithFallback({
+        triage: results[0],
+        shop,
+        language: 'en',
+        tone: 'neighborly',
+        geminiApiKey: 'test-key-simulated',
+      });
+      expect(blankPromoFallback.aiSource).toBe('deterministic');
+
+      // Case 2: Gemini succeeds -> sends x-goog-api-key header (not URL query), sanitizes & caches
+      const promoFetchMock = vi.fn().mockResolvedValue({
         ok: true,
         json: async () => ({
           candidates: [
@@ -234,6 +289,7 @@ describe('ShopSense REST API Integration', () => {
           ],
         }),
       } as Response);
+      globalThis.fetch = promoFetchMock;
 
       const aiPromo = await generatePromoWithFallback({
         triage: results[0],
@@ -245,8 +301,24 @@ describe('ShopSense REST API Integration', () => {
       expect(aiPromo.aiSource).toBe('gemini');
       expect(aiPromo.whatsappMessage).not.toContain('<script>');
       expect(aiPromo.whatsappMessage).toContain('Fresh Croissants 35% OFF');
+      const [promoUrl, promoInit] = promoFetchMock.mock.calls[0];
+      expect(String(promoUrl)).not.toContain('key=');
+      expect((promoInit.headers as Record<string, string>)['x-goog-api-key']).toBe(
+        'test-key-simulated'
+      );
 
-      // Case 3: Triage enrichment falls back on HTTP 500 and handles fenced JSON cleanly
+      // Repeat identical call hits cache without extra fetch
+      const cachedPromo = await generatePromoWithFallback({
+        triage: results[0],
+        shop,
+        language: 'en',
+        tone: 'urgent',
+        geminiApiKey: 'test-key-simulated',
+      });
+      expect(cachedPromo.aiSource).toBe('gemini');
+      expect(promoFetchMock).toHaveBeenCalledTimes(1);
+
+      // Case 3: Triage enrichment falls back on HTTP 500 & empty advice, caches valid fenced JSON
       globalThis.fetch = vi.fn().mockResolvedValue({
         ok: false,
         status: 500,
@@ -259,6 +331,19 @@ describe('ShopSense REST API Integration', () => {
       expect(fallbackTriage.aiSource).toBe('deterministic');
 
       globalThis.fetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          candidates: [{ content: { parts: [{ text: '[]' }] } }],
+        }),
+      } as Response);
+      const emptyAdviceTriage = await enrichTriageNotesWithGemini(
+        results,
+        shop,
+        'test-key-simulated'
+      );
+      expect(emptyAdviceTriage.aiSource).toBe('deterministic');
+
+      const triageFetchMock = vi.fn().mockResolvedValue({
         ok: true,
         json: async () => ({
           candidates: [
@@ -274,6 +359,7 @@ describe('ShopSense REST API Integration', () => {
           ],
         }),
       } as Response);
+      globalThis.fetch = triageFetchMock;
       const enrichedTriage = await enrichTriageNotesWithGemini(
         results,
         shop,
@@ -281,12 +367,26 @@ describe('ShopSense REST API Integration', () => {
       );
       expect(enrichedTriage.aiSource).toBe('gemini');
       expect(enrichedTriage.results[0].reasoning).toBe('Run evening 35% clearance bundle.');
+      const [triageUrl, triageInit] = triageFetchMock.mock.calls[0];
+      expect(String(triageUrl)).not.toContain('key=');
+      expect((triageInit.headers as Record<string, string>)['x-goog-api-key']).toBe(
+        'test-key-simulated'
+      );
+
+      // Repeat call uses cache
+      const cachedTriage = await enrichTriageNotesWithGemini(
+        results,
+        shop,
+        'test-key-simulated'
+      );
+      expect(cachedTriage.aiSource).toBe('gemini');
+      expect(triageFetchMock).toHaveBeenCalledTimes(1);
     } finally {
       globalThis.fetch = originalFetch;
     }
   });
 
-  it('rejects negative PATCH updates and returns JSON 404 on unknown API routes', async () => {
+  it('rejects negative/null PATCH updates, unsupported currency, malformed JSON, bad promo requests, and oversized bulk arrays', async () => {
     const createRes = await fetch(`${baseUrl}/api/inventory`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -307,9 +407,132 @@ describe('ShopSense REST API Integration', () => {
     });
     expect(badPatch.status).toBe(400);
 
+    const nullPatch = await fetch(`${baseUrl}/api/inventory/${created.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ quantity: null }),
+    });
+    expect(nullPatch.status).toBe(400);
+
+    const badCurrency = await fetch(`${baseUrl}/api/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        shopName: 'Om Bakery',
+        neighborhood: 'FC Road',
+        currencySymbol: 'BTC',
+        pickupWindow: 'Today 8 PM',
+      }),
+    });
+    expect(badCurrency.status).toBe(400);
+
+    const malformedJson = await fetch(`${baseUrl}/api/inventory`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{"name": "Broken"',
+    });
+    expect(malformedJson.status).toBe(400);
+
+    const missingItemIdPromo = await fetch(`${baseUrl}/api/promos/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ language: 'en', tone: 'urgent' }),
+    });
+    expect(missingItemIdPromo.status).toBe(400);
+
+    const unknownItemPromo = await fetch(`${baseUrl}/api/promos/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ itemId: 'does-not-exist' }),
+    });
+    expect(unknownItemPromo.status).toBe(404);
+
+    const badDiscountPromo = await fetch(`${baseUrl}/api/promos/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ itemId: created.id, discountPct: 90 }),
+    });
+    expect(badDiscountPromo.status).toBe(400);
+
+    const arrayBulkRes = await fetch(`${baseUrl}/api/inventory/bulk`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        items: [
+          { name: 'Masala Chai', quantity: 10, unitPrice: 150, expiryOrRestockDate: '2027-01-10' },
+          { name: 'Invalid Item', quantity: -2, unitPrice: 50 },
+        ],
+      }),
+    });
+    expect(arrayBulkRes.status).toBe(201);
+    const arrayBulkBody = await arrayBulkRes.json();
+    expect(arrayBulkBody.addedCount).toBe(1);
+    expect(arrayBulkBody.lineErrors).toHaveLength(1);
+
+    const oversizedBulk = await fetch(`${baseUrl}/api/inventory/bulk`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        items: Array.from({ length: 501 }, () => ({
+          name: 'Test',
+          quantity: 1,
+          unitPrice: 10,
+        })),
+      }),
+    });
+    expect(oversizedBulk.status).toBe(400);
+
     const unknownApi = await fetch(`${baseUrl}/api/does-not-exist`);
     expect(unknownApi.status).toBe(404);
     const unknownBody = await unknownApi.json();
     expect(unknownBody.error).toBe('API endpoint not found.');
+  });
+
+  it('skips Gemini on default /api/triage (without ?ai=1) and enforces rate limits cleanly', async () => {
+    const limitedInstance = createApp({
+      dbPath: ':memory:',
+      seedIfEmpty: true,
+      geminiApiKey: 'test-key-simulated',
+      rateLimitMax: { aiTriage: 1, promos: 1, bulk: 1 },
+    });
+    const limitedServer = limitedInstance.app.listen(0, '127.0.0.1');
+    await new Promise<void>((resolve) => limitedServer.once('listening', resolve));
+    const addr = limitedServer.address() as { port: number };
+    const limitedUrl = `http://127.0.0.1:${addr.port}`;
+
+    const originalFetch = globalThis.fetch;
+    try {
+      const fetchSpy = vi.fn();
+      globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+      // Default GET /api/triage must NOT trigger Gemini
+      const defaultTriage = await originalFetch(`${limitedUrl}/api/triage`);
+      expect(defaultTriage.status).toBe(200);
+      const defaultBody = await defaultTriage.json();
+      expect(defaultBody.aiSource).toBe('deterministic');
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      const itemId = defaultBody.items[0].item.id;
+      const firstPromo = await originalFetch(`${limitedUrl}/api/promos/generate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ itemId, language: 'en', tone: 'urgent' }),
+      });
+      expect(firstPromo.status).toBe(200);
+
+      const secondPromo = await originalFetch(`${limitedUrl}/api/promos/generate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ itemId, language: 'en', tone: 'urgent' }),
+      });
+      expect(secondPromo.status).toBe(429);
+      expect(secondPromo.headers.get('retry-after')).toBeTruthy();
+    } finally {
+      globalThis.fetch = originalFetch;
+      await new Promise<void>((resolve, reject) =>
+        limitedServer.close((err) => (err ? reject(err) : resolve()))
+      );
+      limitedInstance.db.close();
+    }
   });
 });

@@ -1,6 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { getLocalIsoDate } from '../shared/triage.js';
 import {
   InventoryItem,
   InventoryItemInput,
@@ -13,6 +15,7 @@ export interface ShopSenseDb {
   listItems(): InventoryItem[];
   getItemById(id: string): InventoryItem | null;
   createItem(input: InventoryItemInput): InventoryItem;
+  createItemsBulk(inputs: InventoryItemInput[]): InventoryItem[];
   updateItem(id: string, input: InventoryItemInput): InventoryItem | null;
   deleteItem(id: string): boolean;
   countItems(): number;
@@ -20,9 +23,7 @@ export interface ShopSenseDb {
 }
 
 function addDaysIso(days: number): string {
-  const d = new Date();
-  d.setUTCDate(d.getUTCDate() + days);
-  return d.toISOString().slice(0, 10);
+  return getLocalIsoDate(days);
 }
 
 const DEFAULT_SETTINGS: ShopSettings = {
@@ -120,6 +121,7 @@ export function createDatabase(
   const db = new DatabaseSync(dbPath);
   db.exec(`
     PRAGMA journal_mode = WAL;
+    PRAGMA busy_timeout = 5000;
     CREATE TABLE IF NOT EXISTS inventory_items (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
@@ -188,7 +190,7 @@ export function createDatabase(
 
   const createItem = (input: InventoryItemInput): InventoryItem => {
     const now = new Date().toISOString();
-    const id = `item-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+    const id = `item-${randomUUID()}`;
     insertStmt.run(
       id,
       input.name,
@@ -207,14 +209,25 @@ export function createDatabase(
     return { ...input, id, createdAt: now, updatedAt: now };
   };
 
+  const createItemsBulk = (inputs: InventoryItemInput[]): InventoryItem[] => {
+    if (inputs.length === 0) return [];
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const created = inputs.map((input) => createItem(input));
+      db.exec('COMMIT');
+      return created;
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  };
+
   const countRow = db
     .prepare('SELECT COUNT(*) AS cnt FROM inventory_items')
     .get() as { cnt: number };
 
   if (options.seedIfEmpty && countRow.cnt === 0) {
-    for (const starter of getStarterItems()) {
-      createItem(starter);
-    }
+    createItemsBulk(getStarterItems());
   }
 
   return {
@@ -257,6 +270,7 @@ export function createDatabase(
     },
 
     createItem,
+    createItemsBulk,
 
     updateItem(id: string, input: InventoryItemInput): InventoryItem | null {
       const existing = db

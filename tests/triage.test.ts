@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { evaluateInventoryTriage } from '../shared/triage.js';
+import { evaluateInventoryTriage, getLocalIsoDate } from '../shared/triage.js';
 import { buildDeterministicPromo } from '../shared/promo.js';
 import { InventoryItem, ShopSettings } from '../shared/types.js';
 
@@ -134,5 +134,98 @@ describe('AI Stock Triage & Promo Engine', () => {
     expect(results[0].bucket).toBe('urgent_clearance');
     expect(results[0].headline).toContain('Expired 2 days ago');
     expect(results[0].reasoning).toContain('Past expiry date');
+  });
+
+  it('skips low-stock restock_alert and clearance items when selecting smart_bundle anchors', () => {
+    const items = [
+      makeItem({
+        id: 'low-fast',
+        name: 'FarmFresh A2 Milk',
+        quantity: 4,
+        lowStockThreshold: 8,
+        dailySalesRate: 14,
+        dateType: 'restock',
+        expiryOrRestockDate: '2026-11-30',
+      }),
+      makeItem({
+        id: 'expiring-fast',
+        name: 'Fresh Paneer',
+        quantity: 18,
+        lowStockThreshold: 5,
+        dailySalesRate: 10,
+        dateType: 'expiry',
+        expiryOrRestockDate: '2026-11-30',
+      }),
+      makeItem({
+        id: 'healthy-fast',
+        name: 'Classic Basmati Rice',
+        quantity: 22,
+        lowStockThreshold: 5,
+        dailySalesRate: 3,
+        expiryOrRestockDate: '2027-07-27',
+      }),
+      makeItem({
+        id: 'slow-1',
+        name: 'Organic Quinoa',
+        quantity: 16,
+        unitPrice: 320,
+        dailySalesRate: 0.15,
+        lowStockThreshold: 3,
+        daysUnsold: 26,
+        expiryOrRestockDate: '2027-03-29',
+      }),
+    ];
+
+    const { results } = evaluateInventoryTriage(items, '₹', REF_DATE);
+    const slowItem = results.find((r) => r.item.id === 'slow-1')!;
+    expect(slowItem.bucket).toBe('smart_bundle');
+    expect(slowItem.bundleWithItemId).toBe('healthy-fast');
+    expect(slowItem.bundleWithItemName).toBe('Classic Basmati Rice');
+
+    // Without any healthy anchor, smart_bundle still succeeds without pairing a low-stock item
+    const noHealthy = evaluateInventoryTriage(
+      items.filter((i) => i.id !== 'healthy-fast'),
+      '₹',
+      REF_DATE
+    );
+    const slowAlone = noHealthy.results.find((r) => r.item.id === 'slow-1')!;
+    expect(slowAlone.bucket).toBe('smart_bundle');
+    expect(slowAlone.bundleWithItemId).toBeUndefined();
+  });
+
+  it('flags restock dates due soon as restock_alert and overstocked items as urgent_clearance', () => {
+    const items = [
+      makeItem({
+        id: 'restock-due',
+        name: 'Whole Milk',
+        quantity: 15,
+        lowStockThreshold: 5,
+        dailySalesRate: 2,
+        dateType: 'restock',
+        expiryOrRestockDate: '2026-12-01', // 2 days away
+      }),
+      makeItem({
+        id: 'overstock-1',
+        name: 'Sparkling Water',
+        quantity: 60,
+        lowStockThreshold: 5,
+        dailySalesRate: 1,
+        daysUnsold: 2,
+        dateType: 'restock',
+        expiryOrRestockDate: '2027-02-01',
+      }),
+    ];
+
+    const { results } = evaluateInventoryTriage(items, '₹', REF_DATE);
+    expect(results.find((r) => r.item.id === 'restock-due')?.bucket).toBe('restock_alert');
+    const overstock = results.find((r) => r.item.id === 'overstock-1')!;
+    expect(overstock.bucket).toBe('urgent_clearance');
+    expect(overstock.headline).toContain('Overstocked');
+  });
+
+  it('formats local calendar dates cleanly without UTC drift', () => {
+    const localMidnight = new Date(2026, 10, 29, 0, 15, 0);
+    expect(getLocalIsoDate(0, localMidnight)).toBe('2026-11-29');
+    expect(getLocalIsoDate(2, localMidnight)).toBe('2026-12-01');
   });
 });

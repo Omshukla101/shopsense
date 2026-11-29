@@ -49,13 +49,20 @@ npm run dev:client
 
 ## Deploy to Google Cloud Run
 
+ShopSense runs as a unified Express 5 + `node:sqlite` full-stack container (`Dockerfile`, `PORT=8080`, `SHOPSENSE_DB_PATH=/tmp/shopsense.db`). Static frontend hosts like Vercel only serve the Vite `dist/` bundle and return `404` on `/api/*` because the persistent Express server and on-disk SQLite (`node:sqlite`) require a container runtime.
+
+Deploy directly from source to Google Cloud Run (using `--max-instances=1` so all requests share the same container SQLite database):
+
 ```bash
 gcloud run deploy shopsense \
   --source . \
   --region asia-south1 \
   --allow-unauthenticated \
-  --set-env-vars "GEMINI_API_KEY=your_key_if_available"
+  --max-instances=1 \
+  --set-env-vars "SHOPSENSE_DB_PATH=/tmp/shopsense.db,GEMINI_API_KEY=your_key_if_available"
 ```
+
+> **Note:** On Cloud Run, `/tmp/shopsense.db` is ephemeral across container restarts/redeploys and automatically seeds starter inventory if empty. For multi-instance scaling or durable cross-restart persistence, mount Cloud Storage / persistent volume or back `db.ts` with an external database.
 
 ---
 
