@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: shopsense-api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    envVars:
+      - key: PORT
+        value: 10000
+      - key: NODE_ENV
+        value: production
+      - key: SHOPSENSE_DB_PATH
+        value: /tmp/shopsense.db
+      - key: GEMINI_API_KEY
+        sync: false
