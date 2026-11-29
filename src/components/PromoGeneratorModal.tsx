@@ -16,7 +16,7 @@ import {
   TriageItemResult,
 } from '../../shared/types';
 import { formatCurrency } from '../../shared/triage';
-import { apiClient } from '../api/client';
+import { ApiError, apiClient } from '../api/client';
 import { useDialogFocus } from '../hooks/useDialogFocus';
 
 interface PromoGeneratorModalProps {
@@ -45,83 +45,131 @@ export const PromoGeneratorModal: React.FC<PromoGeneratorModalProps> = ({
   const [language, setLanguage] = useState<PromoLanguage>('en');
   const [tone, setTone] = useState<PromoTone>('neighborly');
   const [discountPct, setDiscountPct] = useState<number>(20);
+  const [debouncedDiscountPct, setDebouncedDiscountPct] = useState<number>(20);
   const [promo, setPromo] = useState<GeneratedPromo | null>(null);
   const [editableMessage, setEditableMessage] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copiedWhatsApp, setCopiedWhatsApp] = useState(false);
   const [copiedSign, setCopiedSign] = useState(false);
+  const [copyAnnouncement, setCopyAnnouncement] = useState<string | null>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
+  const whatsappTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const signTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useDialogFocus(Boolean(triage), dialogRef, onClose);
 
   useEffect(() => {
+    return () => {
+      if (whatsappTimerRef.current) clearTimeout(whatsappTimerRef.current);
+      if (signTimerRef.current) clearTimeout(signTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
     if (triage) {
-      setDiscountPct(Math.max(10, triage.suggestedDiscountPct || 20));
+      const initialDiscount = Math.max(10, triage.suggestedDiscountPct || 20);
+      setPromo(null);
+      setEditableMessage('');
+      setError(null);
+      setCopiedWhatsApp(false);
+      setCopiedSign(false);
+      setCopyAnnouncement(null);
+      setDiscountPct(initialDiscount);
+      setDebouncedDiscountPct(initialDiscount);
       setLanguage('en');
       setTone(triage.bucket === 'urgent_clearance' ? 'urgent' : 'neighborly');
     }
   }, [triage]);
 
   useEffect(() => {
-    if (!triage) return;
-    let cancelled = false;
+    if (!triage || discountPct === debouncedDiscountPct) return;
+    const timer = setTimeout(() => {
+      setDebouncedDiscountPct(discountPct);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [triage, discountPct, debouncedDiscountPct]);
+
+  const triageItemId = triage?.item.id ?? null;
+
+  useEffect(() => {
+    if (!triageItemId) return;
+    const controller = new AbortController();
     setLoading(true);
     setError(null);
 
     apiClient
-      .generatePromo({
-        itemId: triage.item.id,
-        language,
-        tone,
-        discountPct,
-      })
+      .generatePromo(
+        {
+          itemId: triageItemId,
+          language,
+          tone,
+          discountPct: debouncedDiscountPct,
+        },
+        { signal: controller.signal }
+      )
       .then((res) => {
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setPromo(res);
           setEditableMessage(res.whatsappMessage);
         }
       })
       .catch((err) => {
-        if (!cancelled) {
-          setError(err instanceof Error ? err.message : 'Failed to generate promo.');
-        }
+        if (controller.signal.aborted) return;
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        const msg =
+          err instanceof ApiError || err instanceof Error
+            ? err.message
+            : 'Failed to generate promo.';
+        setError(msg);
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!controller.signal.aborted) {
+          setLoading(false);
+        }
       });
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [triage, language, tone, discountPct]);
+  }, [triageItemId, language, tone, debouncedDiscountPct]);
 
   if (!triage) return null;
 
-  const copyTextSafe = async (text: string, onDone: () => void) => {
+  const copyTextSafe = async (
+    text: string,
+    label: string,
+    onDone: () => void
+  ) => {
     try {
       await navigator.clipboard.writeText(text);
       onDone();
+      setCopyAnnouncement(`${label} copied to clipboard.`);
     } catch {
       setError('Clipboard permission denied. Select and copy the text manually.');
     }
   };
 
   const copyWhatsApp = () => {
-    void copyTextSafe(editableMessage, () => {
+    if (!editableMessage.trim() || loading) return;
+    void copyTextSafe(editableMessage, 'WhatsApp message', () => {
       setCopiedWhatsApp(true);
-      setTimeout(() => setCopiedWhatsApp(false), 1800);
+      if (whatsappTimerRef.current) clearTimeout(whatsappTimerRef.current);
+      whatsappTimerRef.current = setTimeout(() => setCopiedWhatsApp(false), 1800);
     });
   };
 
   const copySignboard = () => {
     if (!promo) return;
     const signText = `${promo.signboardHeadline}\n${promo.signboardSubtext}\n${promo.signboardFooter}`;
-    void copyTextSafe(signText, () => {
+    void copyTextSafe(signText, 'Counter signboard text', () => {
       setCopiedSign(true);
-      setTimeout(() => setCopiedSign(false), 1800);
+      if (signTimerRef.current) clearTimeout(signTimerRef.current);
+      signTimerRef.current = setTimeout(() => setCopiedSign(false), 1800);
     });
   };
+
+  const hasWhatsAppMessage = Boolean(editableMessage.trim()) && !loading;
 
   return (
     <div
@@ -131,23 +179,26 @@ export const PromoGeneratorModal: React.FC<PromoGeneratorModalProps> = ({
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-gray-950/65 p-4 backdrop-blur-xs"
+      className="print-modal-root fixed inset-0 z-50 flex items-center justify-center bg-gray-950/65 p-4 backdrop-blur-xs"
     >
       <div
         ref={dialogRef}
         tabIndex={-1}
-        className="max-h-[92vh] w-full max-w-4xl overflow-y-auto rounded-3xl border border-slate-200 bg-white shadow-2xl"
+        className="print-modal-card max-h-[92vh] w-full max-w-4xl overflow-y-auto rounded-3xl border border-slate-400 bg-white shadow-2xl"
       >
-        <div className="sticky top-0 z-10 flex items-center justify-between border-b border-slate-100 bg-white px-6 py-4 no-print">
-          <div className="flex items-center gap-2.5">
-            <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-700 text-white">
+        <div className="sticky top-0 z-10 flex items-center justify-between gap-3 border-b border-slate-200 bg-white px-6 py-4 no-print">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-700 text-white">
               <Sparkles className="h-4 w-4" aria-hidden="true" />
             </span>
-            <div>
-              <h2 id="promo-dialog-title" className="text-base font-extrabold text-gray-900">
+            <div className="min-w-0">
+              <h2
+                id="promo-dialog-title"
+                className="truncate text-base font-extrabold text-gray-900"
+              >
                 Hyperlocal Promo Generator — {triage.item.name}
               </h2>
-              <p className="text-xs text-gray-700">
+              <p className="text-xs font-medium text-gray-700">
                 Tailored for WhatsApp Broadcasts &amp; In-Store Counter Signboards
               </p>
             </div>
@@ -156,30 +207,34 @@ export const PromoGeneratorModal: React.FC<PromoGeneratorModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Close promo generator"
-            className="rounded-xl p-2 text-gray-700 hover:bg-slate-100"
+            className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-xl border border-slate-400 text-gray-800 hover:bg-slate-100"
           >
             <X className="h-5 w-5" aria-hidden="true" />
           </button>
         </div>
 
-        <div className="grid grid-cols-1 gap-6 p-6 lg:grid-cols-12">
+        <div className="print-modal-grid grid grid-cols-1 gap-6 p-6 lg:grid-cols-12">
           {/* Left: Controls + WhatsApp Broadcast */}
           <div className="space-y-4 lg:col-span-7 no-print">
             {/* Language & Tone */}
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
                 <span className="block text-xs font-bold text-gray-900">Language</span>
-                <div role="group" aria-label="Select promo language" className="mt-1.5 flex flex-wrap gap-1.5">
+                <div
+                  role="group"
+                  aria-label="Select promo language"
+                  className="mt-1.5 flex flex-wrap gap-1.5"
+                >
                   {LANGUAGES.map((l) => (
                     <button
                       key={l.id}
                       type="button"
                       aria-pressed={language === l.id}
                       onClick={() => setLanguage(l.id)}
-                      className={`rounded-lg px-2.5 py-1.5 text-xs font-bold ${
+                      className={`min-h-11 rounded-lg px-3 py-2 text-xs font-bold ${
                         language === l.id
-                          ? 'bg-gray-900 text-white'
-                          : 'bg-slate-100 text-gray-800 hover:bg-slate-200'
+                          ? 'focus-on-dark bg-gray-900 text-white'
+                          : 'border border-slate-500 bg-slate-100 text-gray-900 hover:bg-slate-200'
                       }`}
                     >
                       {l.label}
@@ -189,18 +244,24 @@ export const PromoGeneratorModal: React.FC<PromoGeneratorModalProps> = ({
               </div>
 
               <div>
-                <span className="block text-xs font-bold text-gray-900">Promotional Tone</span>
-                <div role="group" aria-label="Select promo tone" className="mt-1.5 flex flex-wrap gap-1.5">
+                <span className="block text-xs font-bold text-gray-900">
+                  Promotional Tone
+                </span>
+                <div
+                  role="group"
+                  aria-label="Select promo tone"
+                  className="mt-1.5 flex flex-wrap gap-1.5"
+                >
                   {TONES.map((t) => (
                     <button
                       key={t.id}
                       type="button"
                       aria-pressed={tone === t.id}
                       onClick={() => setTone(t.id)}
-                      className={`rounded-lg px-2.5 py-1.5 text-xs font-bold ${
+                      className={`min-h-11 rounded-lg px-3 py-2 text-xs font-bold ${
                         tone === t.id
                           ? 'bg-emerald-700 text-white'
-                          : 'bg-slate-100 text-gray-800 hover:bg-slate-200'
+                          : 'border border-slate-500 bg-slate-100 text-gray-900 hover:bg-slate-200'
                       }`}
                     >
                       {t.label}
@@ -211,14 +272,19 @@ export const PromoGeneratorModal: React.FC<PromoGeneratorModalProps> = ({
             </div>
 
             {/* Discount Slider */}
-            <div className="rounded-2xl border border-slate-200 bg-slate-50 p-3.5">
+            <div className="rounded-2xl border border-slate-400 bg-slate-50 p-3.5">
               <div className="flex items-center justify-between">
-                <label htmlFor="discount-slider" className="text-xs font-bold text-gray-900">
+                <label
+                  htmlFor="discount-slider"
+                  className="text-xs font-bold text-gray-900"
+                >
                   Offer Discount
                 </label>
                 <span className="font-mono-num rounded-lg bg-emerald-700 px-2.5 py-0.5 text-xs font-bold text-white">
                   {discountPct}% OFF
-                  {promo ? ` (${formatCurrency(promo.dealPrice, settings.currencySymbol)})` : ''}
+                  {promo
+                    ? ` (${formatCurrency(promo.dealPrice, settings.currencySymbol)})`
+                    : ''}
                 </span>
               </div>
               <input
@@ -229,41 +295,56 @@ export const PromoGeneratorModal: React.FC<PromoGeneratorModalProps> = ({
                 step={5}
                 value={discountPct}
                 onChange={(e) => setDiscountPct(Number(e.target.value))}
-                className="mt-2 w-full accent-emerald-700"
+                className="mt-2 h-6 w-full cursor-pointer accent-emerald-700"
               />
             </div>
 
             {error && (
-              <div role="alert" className="rounded-xl bg-red-50 p-3 text-xs font-bold text-red-900">
+              <div
+                role="alert"
+                className="rounded-xl border border-red-400 bg-red-50 p-3 text-xs font-bold text-red-900"
+              >
                 {error}
               </div>
             )}
 
             {/* WhatsApp Message */}
             <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <label htmlFor="whatsapp-copy" className="text-xs font-bold text-gray-900">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="whatsapp-copy"
+                  className="text-xs font-bold text-gray-900"
+                >
                   WhatsApp Broadcast Message
                 </label>
-                {promo && (
-                  <span className="text-[11px] font-semibold text-gray-700">
-                    Source: {promo.aiSource === 'gemini' ? 'Gemini AI' : 'ShopSense Engine'}
-                  </span>
-                )}
+                <span className="text-[11px] font-semibold text-gray-700">
+                  {loading
+                    ? 'Generating tailored local copy...'
+                    : promo
+                      ? `Source: ${promo.aiSource === 'gemini' ? 'Gemini AI' : 'ShopSense Engine'}`
+                      : ''}
+                </span>
               </div>
               <textarea
                 id="whatsapp-copy"
                 rows={7}
-                value={loading ? 'Generating tailored local copy...' : editableMessage}
+                value={editableMessage}
+                readOnly={loading}
+                aria-busy={loading}
+                placeholder={
+                  loading
+                    ? 'Generating tailored local copy...'
+                    : 'Your localized WhatsApp promotion will appear here...'
+                }
                 onChange={(e) => setEditableMessage(e.target.value)}
-                className="w-full rounded-2xl border border-slate-300 bg-emerald-50/40 p-3.5 text-xs leading-relaxed text-gray-900"
+                className="w-full rounded-2xl border border-slate-500 bg-emerald-50/40 p-3.5 text-xs leading-relaxed text-gray-900 placeholder:text-gray-600"
               />
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
                   onClick={copyWhatsApp}
-                  disabled={!editableMessage}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-gray-900 px-4 py-2 text-xs font-bold text-white hover:bg-gray-800"
+                  disabled={!hasWhatsAppMessage}
+                  className="focus-on-dark inline-flex min-h-11 items-center gap-1.5 rounded-xl bg-gray-900 px-4 py-2 text-xs font-bold text-white hover:bg-gray-800 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {copiedWhatsApp ? (
                     <Check className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
@@ -272,23 +353,35 @@ export const PromoGeneratorModal: React.FC<PromoGeneratorModalProps> = ({
                   )}
                   {copiedWhatsApp ? 'Copied!' : 'Copy WhatsApp Message'}
                 </button>
-                <a
-                  href={`https://wa.me/?text=${encodeURIComponent(editableMessage)}`}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-800"
-                >
-                  <MessageCircle className="h-3.5 w-3.5" aria-hidden="true" />
-                  Open in WhatsApp
-                  <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                </a>
+                {hasWhatsAppMessage ? (
+                  <a
+                    href={`https://wa.me/?text=${encodeURIComponent(editableMessage)}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex min-h-11 items-center gap-1.5 rounded-xl bg-emerald-700 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-800"
+                  >
+                    <MessageCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                    Open in WhatsApp
+                    <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                  </a>
+                ) : (
+                  <button
+                    type="button"
+                    disabled
+                    className="inline-flex min-h-11 cursor-not-allowed items-center gap-1.5 rounded-xl bg-emerald-700 px-4 py-2 text-xs font-bold text-white opacity-50"
+                  >
+                    <MessageCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                    Open in WhatsApp
+                    <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                )}
               </div>
             </div>
           </div>
 
           {/* Right: Printable In-Store Counter Signboard */}
           <div className="space-y-3 lg:col-span-5">
-            <div className="flex items-center justify-between no-print">
+            <div className="flex flex-wrap items-center justify-between gap-2 no-print">
               <span className="text-xs font-bold uppercase tracking-wide text-gray-800">
                 In-Store Counter Signboard
               </span>
@@ -296,7 +389,8 @@ export const PromoGeneratorModal: React.FC<PromoGeneratorModalProps> = ({
                 <button
                   type="button"
                   onClick={copySignboard}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-2.5 py-1 text-xs font-bold text-gray-800 hover:bg-slate-50"
+                  disabled={!promo}
+                  className="inline-flex min-h-11 items-center gap-1 rounded-lg border border-slate-500 bg-white px-3 py-2 text-xs font-bold text-gray-900 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <Copy className="h-3.5 w-3.5" aria-hidden="true" />
                   {copiedSign ? 'Copied' : 'Copy Text'}
@@ -304,7 +398,8 @@ export const PromoGeneratorModal: React.FC<PromoGeneratorModalProps> = ({
                 <button
                   type="button"
                   onClick={() => window.print()}
-                  className="inline-flex items-center gap-1 rounded-lg bg-gray-900 px-2.5 py-1 text-xs font-bold text-white hover:bg-gray-800"
+                  disabled={!promo}
+                  className="focus-on-dark inline-flex min-h-11 items-center gap-1 rounded-lg bg-gray-900 px-3 py-2 text-xs font-bold text-white hover:bg-gray-800 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <Printer className="h-3.5 w-3.5" aria-hidden="true" />
                   Print Sign
@@ -327,12 +422,16 @@ export const PromoGeneratorModal: React.FC<PromoGeneratorModalProps> = ({
               <p className="mt-2 text-sm font-bold text-gray-800">
                 {promo?.signboardSubtext || ''}
               </p>
-              <div className="mt-5 border-t border-amber-300 pt-3 text-xs font-bold text-gray-800">
+              <div className="mt-5 border-t border-amber-400 pt-3 text-xs font-bold text-gray-800">
                 {promo?.signboardFooter || settings.pickupWindow}
               </div>
             </div>
           </div>
         </div>
+
+        <span aria-live="polite" className="sr-only">
+          {copyAnnouncement}
+        </span>
       </div>
     </div>
   );
